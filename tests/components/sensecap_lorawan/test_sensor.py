@@ -1,13 +1,17 @@
 """Test SenseCAP readings and device lifecycle through LoRaWAN events."""
 
+from collections.abc import Callable
 from dataclasses import replace
+from datetime import timedelta
 from unittest.mock import patch
 
 from lorawan_connection import (
     AddedEvent,
     DeviceDescriptor,
+    DeviceEvent,
     RemovedEvent,
     StatusEvent,
+    Unsubscribe,
     UplinkEvent,
 )
 from lorawan_connection.mock import MockConnection
@@ -16,12 +20,80 @@ from pytest_homeassistant.common import MockConfigEntry, async_load_json_object_
 from sensecap_lorawan import S2100, S2101, S2102, S2103, SenseCapDevice
 from syrupy.assertion import SnapshotAssertion
 
+from homeassistant.components.lorawan.connection import DATA_REGISTRY
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from .const import CATALOG_MODELS
+
+
+async def test_retained_readings(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    connection_entry: MockConfigEntry,
+    mock_connection: MockConnection,
+    descriptor: DeviceDescriptor,
+) -> None:
+    """A quiet device populates both the overview and a later vendor subscription."""
+    fixture = await async_load_json_object_fixture(
+        hass, "s2101.json", "sensecap_lorawan"
+    )
+    yesterday = dt_util.utcnow() - timedelta(days=1)
+    uplink = UplinkEvent(
+        descriptor=descriptor,
+        received_at=yesterday,
+        f_port=fixture["f_port"],
+        data=bytes.fromhex(fixture["payload"]),
+    )
+    status = StatusEvent(
+        descriptor=descriptor,
+        received_at=yesterday,
+        battery_level_unavailable=False,
+        battery_level=42,
+    )
+
+    async def subscribe_with_history(
+        *,
+        brands: frozenset[tuple[str, int | str]] | None,
+        listener: Callable[[DeviceEvent], None],
+    ) -> Unsubscribe:
+        unsubscribe = await mock_connection.async_subscribe(
+            brands=brands, listener=listener
+        )
+        listener(uplink)
+        listener(status)
+        return unsubscribe
+
+    with patch.object(
+        mock_connection,
+        "async_subscribe_with_history",
+        subscribe_with_history,
+        create=True,
+    ):
+        assert await hass.config_entries.async_setup(connection_entry.entry_id)
+        observation = (
+            hass.data[DATA_REGISTRY].connections["network"].devices[descriptor.dev_eui]
+        )
+        assert observation.uplink == uplink
+        assert observation.status == status
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+        assert hass.states.get("sensor.greenhouse_temperature").state == "24.42"
+        assert hass.states.get("sensor.greenhouse_humidity").state == "88.88"
+
+        # A live update must survive a reconnect with older retained data.
+        mock_connection.emit(
+            replace(status, received_at=dt_util.utcnow(), battery_level=80)
+        )
+        model = config_entry.runtime_data.coordinators[
+            ("network", descriptor.dev_eui)
+        ].data
+        assert model.battery_level == 80
+        assert await hass.config_entries.async_reload(connection_entry.entry_id)
+        await hass.async_block_till_done()
+        assert model.battery_level == 80
 
 
 @pytest.mark.parametrize(("stack", "model"), CATALOG_MODELS)

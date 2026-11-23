@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Protocol, runtime_checkable
 
 from lorawan_connection import (
     Connection,
@@ -26,6 +27,18 @@ from homeassistant.util.hass_dict import HassKey
 from .const import SIGNAL_DEVICES_CHANGED
 
 type ConnectionChange = tuple[str, Connection | None]
+
+
+@runtime_checkable
+class _ConnectionWithHistory(Protocol):
+    """Optional backend subscription that includes retained observations."""
+
+    async def async_subscribe_with_history(
+        self,
+        *,
+        brands: frozenset[tuple[str, int | str]] | None,
+        listener: Callable[[DeviceEvent], None],
+    ) -> Unsubscribe: ...
 
 
 @dataclass
@@ -74,6 +87,9 @@ class RegisteredConnection:
         self._entry_id = entry_id
         self._registry = hass.data[DATA_REGISTRY]
         self.configuration_url = configuration_url
+        self.history = (
+            connection if isinstance(connection, _ConnectionWithHistory) else None
+        )
         self.devices: dict[str, DeviceState] = {}
         self._active = False
         self._disconnected = False
@@ -89,13 +105,26 @@ class RegisteredConnection:
             if brands:
                 self._discovery_brands[domain] = brands
 
+    async def async_subscribe(
+        self,
+        *,
+        brands: frozenset[tuple[str, int | str]] | None,
+        listener: Callable[[DeviceEvent], None],
+    ) -> Unsubscribe:
+        """Use retained observations when the backend supplies them."""
+        if self.history is not None:
+            return await self.history.async_subscribe_with_history(
+                brands=brands, listener=listener
+            )
+        return await self.connection.async_subscribe(brands=brands, listener=listener)
+
     async def async_setup(self) -> None:
         """Subscribe to the connection and publish its registration."""
         self._registry.pending_connection_registrations.add(self._entry_id)
         try:
             self._unsubscribes.append(self.connection.on_disconnect(self.unsubscribe))
             self._unsubscribes.append(
-                await self.connection.async_subscribe(
+                await self.async_subscribe(
                     brands=None,
                     listener=self._handle_event,
                 )

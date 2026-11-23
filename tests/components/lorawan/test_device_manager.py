@@ -424,8 +424,12 @@ async def test_disconnect_while_vendor_subscribes() -> None:
         )
         return stop_events
 
-    backend = Mock(async_subscribe=AsyncMock(side_effect=replay))
-    await connection.attach(Mock(spec=RegisteredConnection, connection=backend))
+    registration = Mock(
+        spec=RegisteredConnection,
+        async_subscribe=AsyncMock(side_effect=replay),
+        history=None,
+    )
+    await connection.attach(registration)
     stop_events.assert_called_once_with()
     listener.assert_called_once()
     assert connection.registration is None

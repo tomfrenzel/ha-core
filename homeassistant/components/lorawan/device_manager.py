@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 import logging
 from typing import Any
 
@@ -53,6 +54,7 @@ class _CollectionConnection:
         self.stack_type = stack_type
         self.registration: RegisteredConnection | None = None
         self._devices: dict[str, DeviceDescriptor] = {}
+        self._observed_at: dict[str, dict[EventType, datetime]] = {}
         self._unsubscribe: Unsubscribe | None = None
         self._listeners: list[
             tuple[
@@ -123,7 +125,7 @@ class _CollectionConnection:
                 for pair in brands
             )
         )
-        unsubscribe = await registration.connection.async_subscribe(
+        unsubscribe = await registration.async_subscribe(
             brands=brands, listener=receive
         )
         if self.registration is not registration:
@@ -137,13 +139,36 @@ class _CollectionConnection:
                 )
 
     def emit(self, event: DeviceEvent) -> None:
-        descriptor = event.descriptor or self._devices.get(event.dev_eui)
+        previous = self._devices.get(event.dev_eui)
+        descriptor = event.descriptor or previous
         if descriptor is None:
             return
         if event.type == EventType.REMOVED:
             self._devices.pop(event.dev_eui, None)
+            self._observed_at.pop(event.dev_eui, None)
         else:
             self._devices[event.dev_eui] = descriptor
+            if (
+                previous is not None
+                and descriptor is not previous
+                and (
+                    previous.application_id != descriptor.application_id
+                    or previous.profile_id != descriptor.profile_id
+                    or previous.brand_id != descriptor.brand_id
+                    or previous.model_id != descriptor.model_id
+                )
+            ):
+                self._observed_at.pop(event.dev_eui, None)
+            if (
+                self.registration is not None
+                and self.registration.history is not None
+                and event.type in (EventType.UPLINK, EventType.JOIN, EventType.STATUS)
+            ):
+                # A replacement transport can replay data older than the retained model.
+                latest = self._observed_at.setdefault(event.dev_eui, {})
+                if event.type in latest and event.received_at < latest[event.type]:
+                    return
+                latest[event.type] = event.received_at
         for brands, listener in tuple(self._listeners):
             if brands is None or (descriptor.stack, descriptor.brand_id) in brands:
                 notify([listener], event)
